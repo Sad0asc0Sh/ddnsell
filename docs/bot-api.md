@@ -30,9 +30,9 @@
 
 ### درخواست تکراری — `Idempotency-Key`
 
-به هر `POST` می‌شود سرآیند `Idempotency-Key` داد (حداکثر ۱۰۰ نویسه، مثلاً `receipt-<telegram_id>-<message_id>`). اگر همان درخواست با همان کلید دوباره برسد — ربات بعد از قطعی دوباره فرستاده، یا مشتری دو بار دکمه را زده — **همان جواب اول** برمی‌گردد (با سرآیند `Idempotent-Replayed: true`) و کار دوباره انجام نمی‌شود. همان کلید برای درخواستی متفاوت `422` می‌گیرد. جواب‌ها ۷ روز نگه داشته می‌شوند.
+به هر `POST` یا `PATCH` می‌شود سرآیند `Idempotency-Key` داد (حداکثر ۱۰۰ نویسه، مثلاً `receipt-<telegram_id>-<message_id>`). اگر همان درخواست با همان کلید دوباره برسد — ربات بعد از قطعی دوباره فرستاده، یا مشتری دو بار دکمه را زده — **همان جواب اول** برمی‌گردد (با سرآیند `Idempotent-Replayed: true`) و کار دوباره انجام نمی‌شود. همان کلید برای درخواستی متفاوت `422` می‌گیرد. جواب‌ها ۷ روز نگه داشته می‌شوند.
 
-برای رسیدها حتماً از آن استفاده کنید.
+برای رسیدها و `PATCH`هایی که حجم یا روز اضافه می‌کنند حتماً از آن استفاده کنید.
 
 ## دستورها
 
@@ -391,6 +391,8 @@ def from_panel(secret, header, body):      # body: bytes، همان‌طور ک�
 | `GET /admin/users/{id}` | یک حساب |
 | `POST /admin/users/{id}/status` | `{"status": "suspended"}` یا `{"status": "active"}` |
 | `POST /admin/users/{id}/plan` | `{"plan_id": 1}` — دادن پلن بدون رسید (مثلاً پرداخت نقدی) |
+| `POST /admin/users/{id}/devices` | `{"devices": 3}` — تعداد دستگاه‌های هم‌زمان (۱ تا ۱۰)؛ `max_ips` هم به‌جای `devices` پذیرفته می‌شود. آدرس‌های قدیمی‌تر از تعداد جدید آزاد می‌شوند. خطای `400` با `bad_devices`. پاسخ: `{"ok": true, "message": "تعداد دستگاه تنظیم شد", "user": {...}}` |
+| `PATCH /admin/users/{id}` | ویرایش حساب با هر ترکیبی از فیلدهای زیر — جزئیات پایین‌تر. پاسخ: `{"ok": true, "message": "حساب کاربر به‌روزرسانی شد", "user": {...}}` |
 | `POST /admin/users/{id}/wallet` | `{"amount": "50000", "note": "هدیه"}` — اضافه کردن به کیف پول؛ `"-50000"` کم می‌کند. کمتر از صفر نمی‌شود (`409` با `wallet_short`). به مشتری خبر `wallet.changed` می‌رود |
 | `GET /admin/tickets?status=open` | تیکت‌ها؛ `open` (پیش‌فرض)، `answered`، `closed`، `all` |
 | `GET /admin/tickets/{id}` | یک تیکت با پیام‌ها و صاحبش |
@@ -407,6 +409,40 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" $API/admin/receipts/31/app
 ```
 
 رسیدی که قبلاً تصمیمش گرفته شده: `409` با `already_decided` — دو بار زدن دکمه چیزی را دو بار تمدید نمی‌کند. هر کار با اسم کلید در لاگ پنل ثبت می‌شود. تأیید رسید، جواب تیکت و دادن پلن، مثل پنل، به ربات مشتری هم خبر داده می‌شود.
+
+### ویرایش حساب — `PATCH /admin/users/{id}`
+
+هر ترکیبی از این فیلدها را می‌شود در یک درخواست فرستاد؛ اگر هیچ‌کدام نباشد `400` با `no_fields` است و فیلدهای ناشناخته نادیده گرفته می‌شوند. همهٔ تغییرات یکجا اعمال می‌شوند و جواب `{"ok": true, "message": "حساب کاربر به‌روزرسانی شد", "user": {...}}` است.
+
+| فیلد | معنی |
+|---|---|
+| `quota_bytes` | عدد صحیح `>= 0`؛ حجم کل را مستقیم تنظیم می‌کند. `0` یعنی نامحدود. |
+| `add_quota_bytes` | عدد صحیح `> 0`؛ به حجم کل فعلی اضافه می‌کند. هم‌زمان با `quota_bytes` نمی‌شود (`400` با `quota_conflict`). |
+| `reset_usage` | بولین؛ اگر `true` باشد `used_bytes` و `warned` صفر می‌شوند (مثل ریست مصرف در پنل وب؛ شمارنده‌های هستهٔ رله دست نمی‌خورند). |
+| `expires_at` | رشتهٔ ISO 8601 (UTC یا با منطقهٔ زمانی؛ `null` یا `""` یعنی بدون انقضا). فرمت نامعتبر `400` با `bad_expires_at`. |
+| `add_days` | عدد `> 0` (اعشاری هم می‌شود)؛ روز به `max(الان، expires_at فعلی)` اضافه می‌کند؛ اگر حساب منقضی شده یا تاریخ نداشت از همین لحظه حساب می‌شود. هم‌زمان با `expires_at` نمی‌شود (`400` با `expiry_conflict`). |
+| `devices` یا `max_ips` | عدد صحیح ۱ تا ۱۰؛ مثل `POST /admin/users/{id}/devices`. اگر هر دو فرستاده شوند باید یکی باشند. |
+| `speed_kbps` | عدد صحیح `>= 0`؛ سقف سرعت دانلود به کیلوبیت بر ثانیه؛ `0` یعنی بدون سقف. |
+| `template_id` | عدد صحیح؛ باید در دیتابیس باشد (`404` با `template_not_found`). کلید فروشنده فقط قالب‌هایی را می‌تواند بدهد که مالک برایش تیک زده یا خودش ساخته است (`403` با `template_not_allowed`). |
+| `status` | `"active"` یا `"suspended"`؛ تغییر دستی وضعیت. `"active"` صریح `warned` را صفر می‌کند. |
+
+**فعال‌سازی خودکار:** اگر `status` صراحتاً `"suspended"` فرستاده نشده باشد و حساب قبلاً `over_quota`، `expired` یا `pending` بوده باشد، بعد از اعمال تغییرات اگر حجمش معتبر باشد (`quota_bytes == 0` یا `quota_bytes > used_bytes`) و تاریخش هم معتبر باشد (`expires_at` تهی یا در آینده)، وضعیت خودکار `active` و `warned` صفر می‌شود. حساب `suspended` خودبه‌خود برنمی‌گردد مگر `status: "active"` صریح فرستاده شود.
+
+```sh
+curl -s -X PATCH -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+     -d '{"add_quota_bytes": 5368709120, "add_days": 30, "reset_usage": true, "template_id": 2, "speed_kbps": 8000}' \
+     $API/admin/users/7
+```
+```json
+{"ok": true, "message": "حساب کاربر به‌روزرسانی شد", "user": { ... }}
+```
+```sh
+curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" -H "Content-Type: application/json" \
+     -d '{"devices": 3}' $API/admin/users/7/devices
+```
+```json
+{"ok": true, "message": "تعداد دستگاه تنظیم شد", "user": { ... }}
+```
 
 **خبرهای ادمین** فقط به کلیدهای ادمینی که webhook دارند می‌رسد؛ `telegram_id` در آن‌ها خالی است و `"audience": "admin"` دارند:
 
@@ -428,6 +464,8 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" $API/admin/receipts/31/app
 |---|---|---|
 | 400 | `bad_json`، `bad_request` | بدنه JSON درستی نیست |
 | 400 | `bad_telegram_id`، `bad_ip` | ورودی نادرست |
+| 400 | `bad_devices`، `bad_quota`، `bad_reset_usage`، `bad_expires_at`، `bad_add_days`، `bad_speed`، `bad_template`، `bad_status`، `no_fields` | ورودی `PATCH /admin/users/{id}` یا `POST /admin/users/{id}/devices` نادرست است |
+| 400 | `quota_conflict`، `expiry_conflict` | فیلدهای متضاد در یک `PATCH` |
 | 400 | `plan_required`، `bad_type`، `bad_file`، `empty_file` | رسید ناقص |
 | 400 | `wallet_off`، `bad_amount`، `not_for_wallet` | شارژ کیف پول بسته، مبلغ نادرست، پلنی که با کیف پول خریدنی نیست |
 | 402 | `wallet_short` | موجودی کیف پول برای این پلن کافی نیست |
@@ -438,7 +476,8 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_KEY" $API/admin/receipts/31/app
 | 401 | `unauthorized` | کلید نیست، اشتباه است یا باطل شده |
 | 403 | `ip_not_allowed` | کلید از این آدرس پذیرفته نمی‌شود |
 | 403 | `admin_only` | این کار کلید ادمین می‌خواهد |
-| 404 | `not_found`، `user_not_found`، `ip_not_found`، `ticket_not_found`، `image_not_found` | |
+| 403 | `template_not_allowed` | کلید فروشنده اجازهٔ دادن این قالب را ندارد |
+| 404 | `not_found`، `user_not_found`، `ip_not_found`، `ticket_not_found`، `image_not_found`، `template_not_found` | |
 | 405 | `method_not_allowed` | |
 | 409 | `ip_taken`، `plan_not_on_sale`، `too_many_tickets`، `telegram_in_use`، `already_decided` | |
 | 413 | `too_big` | بیش از حد بزرگ |

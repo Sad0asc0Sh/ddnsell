@@ -2287,6 +2287,19 @@ def seller_full(store, seller):
         >= seller["max_users"]
 
 
+def seller_templates(store, seller):
+    """The templates a reseller may give: those the owner ticked for them,
+    and their own when they make their own - the admin panel's rule."""
+    try:
+        ids = {int(x) for x in json.loads(seller["templates"] or "[]")}
+    except (ValueError, TypeError):
+        ids = set()
+    if seller["templates_mode"] == "own":
+        ids |= {r["id"] for r in store.q(
+            "SELECT id FROM templates WHERE owner_admin = ?", (seller["id"],))}
+    return ids
+
+
 def seller_stopped(store, seller_id):
     """Why a reseller's customers are not served now, or None."""
     if not seller_id:
@@ -7052,6 +7065,236 @@ class AdminAPI:
         return 200, {"ok": True, "message": done,
                      "user": admin_user_view(self.store, user, self.relays)}
 
+    def api_admin_devices(self, body, uid):
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        total = self._int_field(body.get("devices")) if "devices" in body else None
+        if total is None or not 1 <= total <= MAX_DEVICES:
+            return 400, refused("bad_devices", "تعداد دستگاه باید از ۱ تا %d باشد"
+                                % MAX_DEVICES)
+        with self.store.lock:
+            set_devices(self.store.db, user["id"], total)
+            self.store.db.commit()
+        self.admin_log("devices of user #%d -> %d" % (user["id"], total))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (user["id"],))
+        return 200, {"ok": True, "message": "تعداد دستگاه تنظیم شد",
+                     "user": admin_user_view(self.store, user, self.relays)}
+
+    @staticmethod
+    def _int_field(value):
+        """A whole number out of JSON - an int, an integral float or a string
+        of digits - or None. A bool is not a number here."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")):
+                return None
+            return int(value) if value.is_integer() else None
+        if isinstance(value, str):
+            raw = value.strip().translate(MONEY_DIGITS)
+            return int(raw) if re.fullmatch(r"[+-]?\d+", raw) else None
+        return None
+
+    @staticmethod
+    def _num_field(value):
+        """A positive finite number out of JSON, or None."""
+        if isinstance(value, bool) or value is None:
+            return None
+        if isinstance(value, (int, float)):
+            number = float(value)
+        elif isinstance(value, str):
+            try:
+                number = float(value.strip().translate(MONEY_DIGITS))
+            except ValueError:
+                return None
+        else:
+            return None
+        if number != number or number in (float("inf"), float("-inf")) or number <= 0:
+            return None
+        return number
+
+    def api_admin_user_update(self, body, uid):
+        """Change any of an account's limits in one call: what a sales bot
+        needs to top up, extend, reset, reshape or re-template a customer
+        without an SSH session."""
+        user, err = self.admin_target(uid)
+        if err:
+            return err
+        fields = ("quota_bytes", "add_quota_bytes", "reset_usage", "expires_at",
+                  "add_days", "max_ips", "devices", "speed_kbps", "template_id",
+                  "status")
+        if not any(k in body for k in fields):
+            return 400, refused("no_fields", "هیچ فیلدی برای تغییر فرستاده نشد")
+        if "quota_bytes" in body and "add_quota_bytes" in body:
+            return 400, refused("quota_conflict", "quota_bytes و add_quota_bytes را با هم "
+                                                  "نفرستید")
+        if "expires_at" in body and "add_days" in body:
+            return 400, refused("expiry_conflict", "expires_at و add_days را با هم نفرستید")
+        top = (1 << 63) - 1
+
+        quota_set = "quota_bytes" in body
+        quota_val = None
+        if quota_set:
+            quota_val = self._int_field(body.get("quota_bytes"))
+            if quota_val is None or not 0 <= quota_val <= top:
+                return 400, refused("bad_quota", "quota_bytes باید عدد صحیح نامنفی باشد")
+        add_quota = None
+        if "add_quota_bytes" in body:
+            add_quota = self._int_field(body.get("add_quota_bytes"))
+            if add_quota is None or not 0 < add_quota <= top:
+                return 400, refused("bad_quota", "add_quota_bytes باید عدد صحیح مثبت باشد")
+
+        reset_usage = False
+        if "reset_usage" in body:
+            if not isinstance(body.get("reset_usage"), bool):
+                return 400, refused("bad_reset_usage", "reset_usage باید true یا false باشد")
+            reset_usage = body["reset_usage"]
+
+        expires_set = "expires_at" in body
+        expires_val = None
+        if expires_set:
+            raw = body.get("expires_at")
+            if raw is None:
+                expires_val = None
+            elif isinstance(raw, str):
+                text = raw.strip()
+                if not text:
+                    expires_val = None
+                else:
+                    if text.endswith(("Z", "z")):
+                        text = text[:-1] + "+00:00"
+                    try:
+                        when = datetime.fromisoformat(text)
+                    except ValueError:
+                        return 400, refused("bad_expires_at",
+                                            "expires_at باید تاریخ ISO 8601 باشد")
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    expires_val = when.astimezone(timezone.utc).isoformat(timespec="seconds")
+            else:
+                return 400, refused("bad_expires_at",
+                                    "expires_at باید تاریخ ISO 8601 یا null باشد")
+        add_days = None
+        if "add_days" in body:
+            add_days = self._num_field(body.get("add_days"))
+            if add_days is None:
+                return 400, refused("bad_add_days", "add_days باید عدد مثبت باشد")
+
+        devices_val = None
+        seen_devices = []
+        for key in ("devices", "max_ips"):
+            if key in body:
+                n = self._int_field(body.get(key))
+                if n is None or not 1 <= n <= MAX_DEVICES:
+                    return 400, refused("bad_devices", "تعداد دستگاه باید از ۱ تا %d باشد"
+                                        % MAX_DEVICES)
+                seen_devices.append(n)
+        if seen_devices:
+            if len(set(seen_devices)) > 1:
+                return 400, refused("bad_devices", "devices و max_ips باید یکی باشند")
+            devices_val = seen_devices[0]
+
+        speed_val = None
+        if "speed_kbps" in body:
+            speed_val = self._int_field(body.get("speed_kbps"))
+            if speed_val is None or not 0 <= speed_val <= top:
+                return 400, refused("bad_speed", "speed_kbps باید عدد صحیح نامنفی باشد")
+
+        template_val = None
+        if "template_id" in body:
+            template_val = self._int_field(body.get("template_id"))
+            if template_val is None:
+                return 400, refused("bad_template", "template_id باید عدد صحیح باشد")
+            if not self.store.one("SELECT 1 FROM templates WHERE id = ?", (template_val,)):
+                return 404, refused("template_not_found", "این قالب پیدا نشد")
+            seller = getattr(self, "_seller", None)
+            if seller:
+                row = self.store.one("SELECT * FROM admins WHERE id = ?", (seller,))
+                if not row or template_val not in seller_templates(self.store, row):
+                    return 403, refused("template_not_allowed",
+                                        "این قالب برای شما تعریف نشده")
+
+        status_val = None
+        if "status" in body:
+            status_val = body.get("status")
+            if status_val not in ("active", "suspended"):
+                return 400, refused("bad_status", "status باید active یا suspended باشد")
+
+        uid_int = user["id"]
+        now_dt = datetime.now(timezone.utc)
+        changes = []
+        with self.store.lock:
+            fresh = self.store.db.execute("SELECT * FROM users WHERE id = ?",
+                                          (uid_int,)).fetchone()
+            if not fresh:
+                return 404, refused("user_not_found", "این کاربر پیدا نشد")
+            quota = fresh["quota_bytes"] or 0
+            used = fresh["used_bytes"] or 0
+            expires = fresh["expires_at"]
+            warned = fresh["warned"] or 0
+            status_now = fresh["status"]
+            speed = fresh["speed_kbps"] or 0
+            tpl = fresh["template_id"]
+            was = status_now
+            if quota_set:
+                quota = quota_val
+                changes.append("quota=%d" % quota)
+            elif add_quota is not None:
+                if quota + add_quota > top:
+                    return 400, refused("bad_quota", "حجم از حد مجاز بیشتر می‌شود")
+                quota += add_quota
+                changes.append("quota=%d" % quota)
+            if reset_usage:
+                used = 0
+                warned = 0
+                changes.append("usage reset")
+            if expires_set:
+                expires = expires_val
+                changes.append("expires=%s" % (expires or "null"))
+            elif add_days is not None:
+                cur = parse_ts(expires)
+                base = cur if cur and cur > now_dt else now_dt
+                try:
+                    when = base + timedelta(days=add_days)
+                except (OverflowError, ValueError):
+                    return 400, refused("bad_add_days", "add_days از حد مجاز بیشتر است")
+                expires = when.astimezone(timezone.utc).isoformat(timespec="seconds")
+                changes.append("expires=%s" % expires)
+            if devices_val is not None:
+                changes.append("devices=%d" % devices_val)
+            if speed_val is not None:
+                speed = speed_val
+                changes.append("speed=%d" % speed)
+            if template_val is not None:
+                tpl = template_val
+                changes.append("template=#%d" % tpl)
+            if status_val is not None:
+                status_now = status_val
+                if status_val == "active":
+                    warned = 0
+                changes.append("status=%s" % status_now)
+            elif was in ("over_quota", "expired", "pending"):
+                due = parse_ts(expires)
+                if (quota == 0 or quota > used) and (
+                        not expires or (due is not None and due > now_dt)):
+                    status_now = "active"
+                    warned = 0
+                    changes.append("status=active (auto)")
+            if devices_val is not None:
+                set_devices(self.store.db, uid_int, devices_val)
+            self.store.db.execute(
+                "UPDATE users SET quota_bytes = ?, used_bytes = ?, expires_at = ?,"
+                " speed_kbps = ?, template_id = ?, status = ?, warned = ? WHERE id = ?",
+                (quota, used, expires, speed, tpl, status_now, warned, uid_int))
+            self.store.db.commit()
+        self.admin_log("user #%d updated: %s" % (uid_int, ", ".join(changes)))
+        user = self.store.one("SELECT * FROM users WHERE id = ?", (uid_int,))
+        return 200, {"ok": True, "message": "حساب کاربر به‌روزرسانی شد",
+                     "user": admin_user_view(self.store, user, self.relays)}
+
     def api_admin_wallet(self, body, uid):
         """Put money into a wallet or take it out - by hand, with a reason."""
         user, err = self.admin_target(uid)
@@ -7205,8 +7448,10 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
          "admin_decide"),
         ("GET", re.compile(r"/api/v1/admin/users$"), "admin_users"),
         ("GET", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user"),
+        ("PATCH", re.compile(r"/api/v1/admin/users/(\d{1,12})$"), "admin_user_update"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/status$"), "admin_status"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/plan$"), "admin_plan"),
+        ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/devices$"), "admin_devices"),
         ("POST", re.compile(r"/api/v1/admin/users/(\d{1,12})/wallet$"), "admin_wallet"),
         ("GET", re.compile(r"/api/v1/admin/tickets$"), "admin_tickets"),
         ("GET", re.compile(r"/api/v1/admin/tickets/(\d{1,12})$"), "admin_ticket"),
@@ -7243,6 +7488,9 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.handle_api("POST")
+
+    def do_PATCH(self):
+        self.handle_api("PATCH")
 
     def do_DELETE(self):
         self.handle_api("DELETE")
@@ -7313,7 +7561,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
             return self.reply(405, refused("method_not_allowed", "این کار با این روش نمی‌شود"))
 
         body, raw = {}, b""
-        if method == "POST":
+        if method in ("POST", "PATCH"):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -7344,7 +7592,7 @@ class BotAPI(AdminAPI, http.server.BaseHTTPRequestHandler):
 
         run = lambda: getattr(self, "api_" + match[0])(body, *match[1])
         idem = (self.headers.get("Idempotency-Key") or "").strip()
-        if method != "POST" or not idem:
+        if method not in ("POST", "PATCH") or not idem:
             code, obj = run()
             return self.reply(code, obj)
         if len(idem) > 100:
