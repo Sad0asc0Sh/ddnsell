@@ -2555,7 +2555,7 @@ def version_key(v):
 # button, then on the other servers one by one as before. The installer is
 # taken only when its hash is the one GitHub publishes for it - or, where a
 # release carries none, when it is byte for byte the one on the main branch.
-GITHUB_REPO = "mehdi047/doctor-dns"
+GITHUB_REPO = "Sad0asc0Sh/ddnsell"
 GITHUB_API = "https://api.github.com/repos/%s/releases/latest" % GITHUB_REPO
 GITHUB_RAW = "https://raw.githubusercontent.com/%s/main/doctor-dns.sh" % GITHUB_REPO
 SELF_UPGRADE_DIR = "/var/lib/smart-dns/self-upgrade"
@@ -8838,7 +8838,7 @@ class Admin(http.server.BaseHTTPRequestHandler):
                "می‌مانند.</p>"
                "<p>آدرس: <code>%s</code></p>"
                "<p class='muted'>راهنمای کامل دستورها: "
-               "<a href='https://github.com/mehdi047/doctor-dns/blob/main/docs/bot-api.md'"
+               "<a href='https://github.com/Sad0asc0Sh/ddnsell/blob/main/docs/bot-api.md'"
                " target='_blank' rel='noopener'>docs/bot-api.md</a>. "
                "پورت ۸۴۴۵ را اگر فایروال سرور یا دیتاسنتر دارد باز کنید.</p></div>"
                % html.escape(bot_api_url())]

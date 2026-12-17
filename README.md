@@ -136,7 +136,7 @@ One script, run once on each machine. It asks which side it is on and the
 address of the other.
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mehdi047/doctor-dns/main/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://raw.githubusercontent.com/Sad0asc0Sh/ddnsell/main/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 It downloads rather than pipes on purpose. Every config this installs is

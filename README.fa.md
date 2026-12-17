@@ -108,7 +108,7 @@
 یه اسکریپت که یک بار روی هر ماشین ران میشه خودش میپرسه این ماشین کدوم سمته و آدرس اون یکی سرور چیه
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/mehdi047/doctor-dns/main/doctor-dns.sh && sudo bash doctor-dns.sh
+curl -fsSLO https://raw.githubusercontent.com/Sad0asc0Sh/ddnsell/main/doctor-dns.sh && sudo bash doctor-dns.sh
 ```
 
 این اسکریپت عمدا دانلود میشه و پایپ نمیشه چون هر کانفیگی که نصب میکنه داخل خود اسکریپت زیر خط exit 0 ذخیره شده پس باید بتونه فایل خودشو بخونه سوال هم میپرسه که پایپ نمیتونه جواب بده دانلود کردن باعث میشه یه کپی داشته باشید که بتونید بخونید دوباره ران کنید یا باهاش آنینستال کنید اگه فایل کامل دانلود نشه اسکریپت اصلا ران نمیشه
